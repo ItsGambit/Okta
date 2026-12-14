@@ -34,6 +34,8 @@ The script handles vendor repo setup, service configuration, security hardening,
 | RHEL     | RHEL 8/9 · CentOS Stream 8/9 · Alma Linux 8/9 · Amazon Linux 2 / 2023 | `dnf` / `yum`  |
 | SUSE     | SUSE Linux Enterprise Server 15                                  | `zypper`        |
 
+> **Ubuntu 26.04 LTS ("resolute"):** MySQL and PostgreSQL install fine, but MongoDB does not publish packages for 26.04 yet (verified 2026-12-14: its apt repo answers for `resolute` but contains no `mongodb-org` package). The installer now detects this before installing anything. Use `-m -p` (or `--skip-unsupported`) on 26.04, or use Ubuntu 22.04 / 24.04 to get all three.
+
 All databases are installed from their **official vendor repositories** (MySQL Community, PGDG, MongoDB) — never distro-bundled packages.
 
 ---
@@ -156,6 +158,7 @@ Supplying them is only needed in non-interactive / CI pipelines.
 
 | Flag          | Description                                            |
 |---------------|--------------------------------------------------------|
+| `--skip-unsupported` | If a selected database has no vendor packages for this OS, skip it and install the rest instead of aborting (non-interactive mode) |
 | `--dry-run`   | Print every action without executing — safe to run anywhere |
 | `--rollback`  | Attempt to uninstall previously installed databases    |
 | `-v`, `--verbose` | Enable DEBUG-level logging                         |
@@ -439,6 +442,13 @@ sudo bash db-install.sh --rollback
 ---
 
 ## Changelog
+
+### v1.3.8
+
+**Correctness fixes**
+- Fixed (HIGH): On an OS where one vendor repo has no packages (found on Ubuntu 26.04, where MongoDB 8.0 has none), the installer only discovered the problem after MySQL and PostgreSQL were already installed, and then rolled all of them back. New `check_repo_support()` runs before anything is installed and verifies the MongoDB apt `Packages` index actually contains `mongodb-org` for the OS codename (the Release file alone is not enough — it exists but is empty for `resolute`). If unsupported: interactive mode offers to continue without MongoDB; non-interactive mode aborts with no changes unless `--skip-unsupported` is given
+- Fixed (HIGH): Package-manager output (`apt-get`/`dnf`/`yum`/`zypper` update, install, upgrade) was not written to the log file, so failures showed only "package installation failed" with no reason. Added `run_logged()`, which copies stdout+stderr to the log and preserves the command's exit status
+- Added: Ubuntu 26.04 codename (`resolute`) fallback in OS detection
 
 ### v1.3.7
 

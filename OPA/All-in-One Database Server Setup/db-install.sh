@@ -7,9 +7,11 @@
 #                Creates an OPA service account in each database (MySQL +
 #                PostgreSQL) for use with the OPA Database Gateway JIT feature.
 #
-# Version      : 1.3.7
+# Version      : 1.3.8
 # Supported OS : Ubuntu 20.04 / 22.04 / 24.04
 #                Debian 11 (bullseye) / 12 (bookworm)
+#                (Ubuntu 26.04: MySQL + PostgreSQL only — MongoDB publishes no
+#                 packages for it yet; see --skip-unsupported)
 #                RHEL 8 / 9
 #                CentOS Stream 8 / 9
 #                Alma Linux 8 / 9
@@ -54,6 +56,8 @@
 #                              (default: /root/db-credentials.txt)
 #
 #   Other:
+#         --skip-unsupported   If a selected database has no vendor packages for this
+#                              OS, skip it instead of aborting (non-interactive mode)
 #         --dry-run            Print every action without executing
 #         --rollback           Undo a previous installation
 #     -v, --verbose            Enable DEBUG-level output
@@ -68,7 +72,7 @@ set -uo pipefail    # Strict mode: treat unset vars as errors, propagate pipe fa
 # SECTION 1: CONSTANTS & VERSION
 # ==============================================================================
 
-readonly SCRIPT_VERSION="1.3.7"
+readonly SCRIPT_VERSION="1.3.8"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_START_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 readonly SCRIPT_PID="$$"
@@ -93,6 +97,7 @@ VERBOSE=false
 PRODUCTION_MODE=false
 DO_ROLLBACK=false
 ALLOWED_CIDR="10.1.0.0/20"
+SKIP_UNSUPPORTED=false
 
 LOG_FILE="$LOG_FILE_DEFAULT"
 CRED_FILE="$CRED_FILE_DEFAULT"
@@ -392,6 +397,19 @@ run_cmd() {
   return $?
 }
 
+# Like run_cmd, but also copies the command's stdout+stderr into the log file so
+# package-manager errors (e.g. "Unable to locate package") are never lost.
+# Returns the command's own exit status (not tee's).
+run_logged() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    run_cmd "$@"
+    return $?
+  fi
+  log_debug "run_logged: $*"
+  "$@" 2>&1 | tee -a "$LOG_FILE"
+  return "${PIPESTATUS[0]}"
+}
+
 # Show usage/help text and exit
 usage() {
   grep '^#' "${BASH_SOURCE[0]}" | grep -v '^#!/' | sed 's/^# \?//'
@@ -429,6 +447,7 @@ detect_os() {
           20.04) OS_CODENAME="focal" ;;
           22.04) OS_CODENAME="jammy" ;;
           24.04) OS_CODENAME="noble" ;;
+          26.04) OS_CODENAME="resolute" ;;
           *) log_warn "Ubuntu ${OS_VERSION} codename unknown — may affect repo setup." ;;
         esac
       fi
@@ -564,6 +583,69 @@ check_prerequisites() {
 
   [[ "$failed" == "true" ]] && { log_error "Prerequisites failed. Resolve the above errors and retry."; exit 1; }
   log_info "All prerequisite checks passed."
+}
+
+# Returns 0 = MongoDB packages published for this OS codename, 1 = not published,
+# 2 = could not determine (network error — caller should proceed and let apt decide).
+# A codename can exist on repo.mongodb.org (InRelease returns 200) yet contain zero
+# packages — this is what happened on Ubuntu 26.04 "resolute" — so we check the
+# actual Packages index, not just the Release file.
+mongo_apt_repo_has_packages() {
+  local ver="$1" arch base resp code
+  arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+  base="https://repo.mongodb.org/apt/${OS_ID}/dists/${OS_CODENAME}/mongodb-org/${ver}"
+  resp="$(curl -sS --max-time 30 -w '
+%{http_code}' "${base}/multiverse/binary-${arch}/Packages" 2>/dev/null)" || return 2
+  code="${resp##*$'
+'}"
+  resp="${resp%$'
+'*}"
+  case "$code" in
+    200) grep -q '^Package: mongodb-org$' <<<"$resp" && return 0 || return 1 ;;
+    404) return 1 ;;
+    *)   return 2 ;;
+  esac
+}
+
+# Verify — BEFORE any database is installed or touched — that each selected vendor
+# repo actually publishes packages for this OS. Without this, a missing repo is only
+# discovered after earlier databases are installed, and the rollback then removes them.
+check_repo_support() {
+  log_step "Checking vendor repository support for ${OS_ID} ${OS_VERSION}"
+
+  if [[ "$INSTALL_MONGO" == "true" && "$DISTRO_FAMILY" == "debian" && -n "$OS_CODENAME" ]]; then
+    mongo_apt_repo_has_packages "8.0"
+    case $? in
+      0) log_info "MongoDB 8.0 repo : packages available for ${OS_CODENAME}" ;;
+      2) log_warn "MongoDB 8.0 repo : could not verify (network error) — will try anyway." ;;
+      1)
+        log_warn "MongoDB 8.0 repo : NO packages published for ${OS_ID} ${OS_VERSION} (${OS_CODENAME})."
+        log_warn "MongoDB does not support this OS release yet. See https://www.mongodb.com/docs/manual/administration/production-notes/"
+        if [[ "$INSTALL_MYSQL" != "true" && "$INSTALL_PG" != "true" ]]; then
+          log_error "MongoDB was the only database selected, so there is nothing to install. No changes were made."
+          log_error "Use a supported OS (e.g. Ubuntu 22.04 / 24.04, Debian 12) and re-run."
+          exit 1
+        fi
+        if [[ "$SKIP_UNSUPPORTED" == "true" ]]; then
+          log_warn "--skip-unsupported set: continuing WITHOUT MongoDB."
+          INSTALL_MONGO=false
+        elif [[ "$INTERACTIVE" == "true" ]]; then
+          if confirm "Continue and install the other selected database(s) without MongoDB?"; then
+            INSTALL_MONGO=false
+          else
+            log_info "Aborting before any database was installed. Use a supported OS or re-run with -m / -p."
+            exit 1
+          fi
+        else
+          log_error "Aborting before any database was installed (no changes made)."
+          log_error "Re-run with --skip-unsupported to install the others without MongoDB, or use a supported OS."
+          exit 1
+        fi
+        ;;
+    esac
+  else
+    log_info "No repository pre-checks needed for this selection."
+  fi
 }
 
 # Run a full OS package upgrade so database installs land on a fully patched system.
@@ -739,10 +821,10 @@ cleanup_previous_install() {
 pm_update() {
   log_info "Refreshing package metadata…"
   case "$PKG_MANAGER" in
-    apt)    run_cmd apt-get update -y ;;
-    dnf)    run_cmd dnf makecache -y ;;
-    yum)    run_cmd yum makecache -y ;;
-    zypper) run_cmd zypper refresh ;;
+    apt)    run_logged apt-get update -y ;;
+    dnf)    run_logged dnf makecache -y ;;
+    yum)    run_logged yum makecache -y ;;
+    zypper) run_logged zypper refresh ;;
   esac
 }
 
@@ -750,10 +832,10 @@ pm_update() {
 pm_install() {
   log_info "Installing packages: $*"
   case "$PKG_MANAGER" in
-    apt)    run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
-    dnf)    run_cmd dnf install -y "$@" ;;
-    yum)    run_cmd yum install -y "$@" ;;
-    zypper) run_cmd zypper install -y "$@" ;;
+    apt)    run_logged env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
+    dnf)    run_logged dnf install -y "$@" ;;
+    yum)    run_logged yum install -y "$@" ;;
+    zypper) run_logged zypper install -y "$@" ;;
   esac
 }
 
@@ -761,10 +843,10 @@ pm_install() {
 pm_upgrade() {
   log_info "Upgrading all installed packages…"
   case "$PKG_MANAGER" in
-    apt)    run_cmd env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y ;;
-    dnf)    run_cmd dnf upgrade -y ;;
-    yum)    run_cmd yum update -y ;;
-    zypper) run_cmd zypper update -y ;;
+    apt)    run_logged env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y ;;
+    dnf)    run_logged dnf upgrade -y ;;
+    yum)    run_logged yum update -y ;;
+    zypper) run_logged zypper update -y ;;
   esac
 }
 
@@ -1801,6 +1883,7 @@ parse_args() {
       --opa-svc-password)     shift; OPA_SVC_PW="${1:?'--opa-svc-password requires a value'}" ;;
       -l|--log-file)          shift; LOG_FILE="${1:?'--log-file requires a path'}" ;;
       -c|--cred-file)         shift; CRED_FILE="${1:?'--cred-file requires a path'}" ;;
+      --skip-unsupported)     SKIP_UNSUPPORTED=true ;;
       --dry-run)              DRY_RUN=true ;;
       --rollback)             DO_ROLLBACK=true ;;
       -v|--verbose)           VERBOSE=true ;;
@@ -2198,6 +2281,9 @@ main() {
 
   # --- Prerequisites (skipped in rollback mode) ---
   check_prerequisites
+
+  # --- Confirm every selected vendor repo supports this OS (before touching anything) ---
+  check_repo_support
 
   # --- Ensure OS is fully patched before installing DB services ---
   update_system
